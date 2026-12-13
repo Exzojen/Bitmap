@@ -5,6 +5,7 @@
 #include <array>
 #include <exception>
 #include <string>
+#include <utility>
 
 namespace {
 constexpr wchar_t WindowClass[] = L"BitmapWindow";
@@ -32,13 +33,19 @@ void OpenBitmap(HWND window, BitmapImage& image) {
 
     try {
         BitmapImage selected;
-        if (selected.Load(window, path.data())) {
+        const auto result = selected.Load(window, path.data(), Background);
+        if (result == BitmapImage::LoadResult::Ready) {
             image = std::move(selected);
             std::wstring title = WindowTitle;
             title += L" — ";
             title += path.data() + dialog.nFileOffset;
             SetWindowTextW(window, title.c_str());
             InvalidateRect(window, nullptr, FALSE);
+            return;
+        }
+        if (result == BitmapImage::LoadResult::NoFigure) {
+            MessageBoxW(window, L"После удаления фона в файле не осталось фигуры.",
+                WindowTitle, MB_OK | MB_ICONERROR);
             return;
         }
     } catch (const std::exception&) {

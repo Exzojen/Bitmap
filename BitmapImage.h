@@ -8,7 +8,9 @@
 
 class BitmapImage {
 public:
-    bool Load(HWND window, const wchar_t* path);
+    enum class LoadResult { Ready, InvalidFile, NoFigure };
+
+    LoadResult Load(HWND window, const wchar_t* path, COLORREF canvasColor);
     bool Empty() const { return pixels.empty(); }
     RECT Place(const RECT& client) const;
     void Draw(HDC dc, const RECT& target) const;
