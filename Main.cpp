@@ -1,7 +1,9 @@
 #include "BitmapImage.h"
 
 #include <commdlg.h>
+#include <windowsx.h>
 
+#include <algorithm>
 #include <array>
 #include <exception>
 #include <string>
@@ -14,7 +16,26 @@ constexpr wchar_t ImagePrompt[] = L"Выберите файл BMP через м�
 constexpr COLORREF Background = RGB(42, 56, 70);
 constexpr WORD OpenCommand = 100;
 
-void OpenBitmap(HWND window, BitmapImage& image) {
+struct WindowState {
+    BitmapImage image;
+    double centerX = 0.5;
+    double centerY = 0.5;
+    bool dragging = false;
+    POINT dragOffset{};
+    std::array<COLORREF, 16> customColors{};
+
+    RECT FigureAt(HWND window) const {
+        RECT area{};
+        GetClientRect(window, &area);
+        return image.Place(area, centerX, centerY);
+    }
+};
+
+POINT MousePosition(LPARAM parameter) {
+    return {GET_X_LPARAM(parameter), GET_Y_LPARAM(parameter)};
+}
+
+void OpenBitmap(HWND window, WindowState& state) {
     std::array<wchar_t, 32768> path{};
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
@@ -35,7 +56,9 @@ void OpenBitmap(HWND window, BitmapImage& image) {
         BitmapImage selected;
         const auto result = selected.Load(window, path.data(), Background);
         if (result == BitmapImage::LoadResult::Ready) {
-            image = std::move(selected);
+            state.image = std::move(selected);
+            state.centerX = 0.5;
+            state.centerY = 0.5;
             std::wstring title = WindowTitle;
             title += L" — ";
             title += path.data() + dialog.nFileOffset;
@@ -55,7 +78,7 @@ void OpenBitmap(HWND window, BitmapImage& image) {
     MessageBoxW(window, L"Файл BMP не удалось прочитать.", WindowTitle, MB_OK | MB_ICONERROR);
 }
 
-void Paint(HWND window, const BitmapImage& image) {
+void Paint(HWND window, const WindowState& state) {
     PAINTSTRUCT paint{};
     const HDC dc = BeginPaint(window, &paint);
     RECT client{};
@@ -63,8 +86,8 @@ void Paint(HWND window, const BitmapImage& image) {
     const HBRUSH background = CreateSolidBrush(Background);
     FillRect(dc, &paint.rcPaint, background);
     DeleteObject(background);
-    if (!image.Empty()) {
-        image.Draw(dc, image.Place(client));
+    if (!state.image.Empty()) {
+        state.image.Draw(dc, state.image.Place(client, state.centerX, state.centerY));
     } else {
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(228, 233, 239));
@@ -74,16 +97,59 @@ void Paint(HWND window, const BitmapImage& image) {
     EndPaint(window, &paint);
 }
 
+void StartDragging(HWND window, WindowState& state, POINT point) {
+    const auto figure = state.FigureAt(window);
+    if (!state.image.HitTest(figure, point)) {
+        return;
+    }
+    state.dragOffset = {point.x - (figure.left + figure.right) / 2,
+        point.y - (figure.top + figure.bottom) / 2};
+    SetCapture(window);
+    state.dragging = GetCapture() == window;
+}
+
+void MoveFigure(HWND window, WindowState& state, POINT point) {
+    if (!state.dragging) {
+        return;
+    }
+    RECT client{};
+    GetClientRect(window, &client);
+    if (client.right > 0 && client.bottom > 0) {
+        state.centerX = std::clamp(static_cast<double>(point.x - state.dragOffset.x) / client.right, 0.0, 1.0);
+        state.centerY = std::clamp(static_cast<double>(point.y - state.dragOffset.y) / client.bottom, 0.0, 1.0);
+        InvalidateRect(window, nullptr, FALSE);
+    }
+}
+
+void ChooseFill(HWND window, WindowState& state, POINT point) {
+    if (!state.image.HitTest(state.FigureAt(window), point)) {
+        return;
+    }
+    CHOOSECOLORW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = window;
+    dialog.rgbResult = state.image.FillColor();
+    dialog.lpCustColors = state.customColors.data();
+    dialog.Flags = CC_RGBINIT | CC_FULLOPEN;
+    if (ChooseColorW(&dialog)) {
+        state.image.SetFillColor(dialog.rgbResult);
+        InvalidateRect(window, nullptr, FALSE);
+    }
+}
+
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_NCCREATE) {
         const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
     }
-    auto* image = reinterpret_cast<BitmapImage*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    auto* state = reinterpret_cast<WindowState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (!state) {
+        return DefWindowProcW(window, message, wParam, lParam);
+    }
     switch (message) {
     case WM_COMMAND:
         if (LOWORD(wParam) == OpenCommand) {
-            OpenBitmap(window, *image);
+            OpenBitmap(window, *state);
             return 0;
         }
         break;
@@ -93,7 +159,24 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT:
-        Paint(window, *image);
+        Paint(window, *state);
+        return 0;
+    case WM_LBUTTONDOWN:
+        StartDragging(window, *state, MousePosition(lParam));
+        return 0;
+    case WM_MOUSEMOVE:
+        MoveFigure(window, *state, MousePosition(lParam));
+        return 0;
+    case WM_LBUTTONUP:
+        if (GetCapture() == window) {
+            ReleaseCapture();
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        state->dragging = false;
+        return 0;
+    case WM_RBUTTONUP:
+        ChooseFill(window, *state, MousePosition(lParam));
         return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -118,9 +201,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     const HMENU file = CreatePopupMenu();
     AppendMenuW(file, MF_STRING, OpenCommand, L"&Открыть…\tCtrl+O");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(file), L"&Файл");
-    BitmapImage image;
+    WindowState state;
     const HWND window = CreateWindowExW(0, WindowClass, WindowTitle, WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 920, 680, nullptr, menu, instance, &image);
+        CW_USEDEFAULT, CW_USEDEFAULT, 920, 680, nullptr, menu, instance, &state);
     if (!window) {
         DestroyMenu(menu);
         return 1;

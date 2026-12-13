@@ -30,6 +30,10 @@ std::uint32_t DibColor(COLORREF color) {
         | GetBValue(color);
 }
 
+COLORREF WindowsColor(std::uint32_t color) {
+    return RGB((color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff);
+}
+
 template <typename Visit>
 void ForEachEdgePixel(std::size_t width, std::size_t height, Visit visit) {
     for (std::size_t x = 0; x < width; ++x) {
@@ -138,30 +142,76 @@ BitmapImage::LoadResult BitmapImage::Load(HWND window, const wchar_t* path, COLO
     const int figureWidth = bounds.right - bounds.left;
     const int figureHeight = bounds.bottom - bounds.top;
     std::vector<std::uint32_t> figure;
-    figure.reserve(static_cast<std::size_t>(figureWidth) * figureHeight);
+    std::vector<PixelRole> figureRoles;
+    const auto pixelCount = static_cast<std::size_t>(figureWidth) * figureHeight;
+    figure.reserve(pixelCount);
+    figureRoles.reserve(pixelCount);
+    std::unordered_map<std::uint32_t, std::size_t> counts;
+    std::uint32_t fill = 0;
+    std::size_t highestCount = 0;
     for (LONG y = bounds.top; y < bounds.bottom; ++y) {
         const auto row = static_cast<std::size_t>(y) * columns;
         for (LONG x = bounds.left; x < bounds.right; ++x) {
             const auto index = row + x;
-            figure.push_back(outside[index] ? canvas : decoded[index] & ColorMask);
+            if (outside[index]) {
+                figure.push_back(canvas);
+                figureRoles.push_back(PixelRole::Exterior);
+                continue;
+            }
+            const auto color = decoded[index] & ColorMask;
+            figure.push_back(color);
+            figureRoles.push_back(PixelRole::Detail);
+            const auto count = ++counts[color];
+            if (count > highestCount) {
+                fill = color;
+                highestCount = count;
+            }
+        }
+    }
+    for (std::size_t index = 0; index < figure.size(); ++index) {
+        if (figureRoles[index] == PixelRole::Detail && figure[index] == fill) {
+            figureRoles[index] = PixelRole::Fill;
         }
     }
     width = figureWidth;
     height = figureHeight;
+    fillColor = WindowsColor(fill);
     pixels = std::move(figure);
+    roles = std::move(figureRoles);
     return LoadResult::Ready;
 }
 
-RECT BitmapImage::Place(const RECT& client) const {
+RECT BitmapImage::Place(const RECT& client, double centerX, double centerY) const {
     if (Empty() || client.right <= 0 || client.bottom <= 0) {
         return {};
     }
     const double scale = std::min({1.0, 0.90 * client.right / width, 0.90 * client.bottom / height});
     const int drawnWidth = std::max(1, static_cast<int>(width * scale));
     const int drawnHeight = std::max(1, static_cast<int>(height * scale));
-    const int left = (client.right - drawnWidth) / 2;
-    const int top = (client.bottom - drawnHeight) / 2;
+    const LONG left = std::clamp(static_cast<LONG>(client.right * centerX - drawnWidth / 2.0),
+        0L, client.right - drawnWidth);
+    const LONG top = std::clamp(static_cast<LONG>(client.bottom * centerY - drawnHeight / 2.0),
+        0L, client.bottom - drawnHeight);
     return {left, top, left + drawnWidth, top + drawnHeight};
+}
+
+bool BitmapImage::HitTest(const RECT& target, POINT point) const {
+    if (!PtInRect(&target, point)) {
+        return false;
+    }
+    const auto x = static_cast<std::size_t>(point.x - target.left) * width / (target.right - target.left);
+    const auto y = static_cast<std::size_t>(point.y - target.top) * height / (target.bottom - target.top);
+    return roles[y * width + x] != PixelRole::Exterior;
+}
+
+void BitmapImage::SetFillColor(COLORREF color) {
+    fillColor = color;
+    const auto dib = DibColor(color);
+    for (std::size_t index = 0; index < pixels.size(); ++index) {
+        if (roles[index] == PixelRole::Fill) {
+            pixels[index] = dib;
+        }
+    }
 }
 
 void BitmapImage::Draw(HDC dc, const RECT& target) const {
